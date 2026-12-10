@@ -163,61 +163,66 @@ $(function(){
 					break;
 				case 'recent':
 					recentRequested = true;
-					if( msg.Value.length == 0 ) {
-						break;
-					}
-					$("#recent").show();
-					$("#recent_urls").empty();
-					for (let i=0; i< msg.Value.length; i++) {
-						let artist = msg.Value[i].Artist;
-						let title = msg.Value[i].Title;
-						// let description = msg.Value[i].Description;
-						// if(description.length == 0) description = "n/a";
-						let $ru = $("<div>", {class: 'recent_url'});
-						let $cont = $("<div>", {class: 'media_meta'});
-						$cont.append($("<span>", {class: 'media_artist', text: artist}));
-						$cont.append($("<span>", { class: 'media_title', text: title }));
-						// let $description = $("<div>", { class: 'media_description', text: description });
-						// $cont.append($description);
-						$ru.click(function() {
-							$(this).closest(".recent_url").toggleClass("selected");
-							if( $(".recent_url.selected").length > 0 ) {
-								$("#controls").show();
-								$("#controls").addClass("fade");
-							} else {
-								$("#controls").removeClass("fade");
-								$("#controls").hide();
-							}
-							// $description.slideToggle().addClass('overflow_scroll');
-						});
-						$ru.append($cont);
-
-						let $media = $("<div>", {class: 'media'});
-						$playButton = $("<svg>", {version: "2.0"}).append( $("<use>", {href: "#play-btn"}) );
-						let $mediaPlay = $("<div>", {class: 'stream_play', html: $playButton});
-						// 'refresh' play button content to allow SVG to display
-						$mediaPlay.html($mediaPlay.html());
-						$mediaPlay.data("stream_url", msg.Value[i].URL);
-						$mediaPlay.data("artist", artist);
-						$mediaPlay.data("title", title);
-						$mediaPlay.click(streamPlayClick);
-						$media.append($mediaPlay);
-						const progress = getMediaProgress(title, artist);
-						if (progress.duration > 0) {
-							const currentTime = new Date(progress.currentTime * 1000).toISOString().slice(11, 19);
-							const duration = new Date(progress.duration * 1000).toISOString().slice(11, 19);
-							let mediaProgressTxt = currentTime + " / " + duration + " - " + progress.percent.toFixed(0).padStart(3) + "%";
-							mediaProgressTxt = mediaProgressTxt.replaceAll(" ", "&nbsp;");
-							let $mediaProgress = $("<div>", { class: 'media_progress', html: mediaProgressTxt });
-							$media.append($mediaProgress);
-						}
-						$ru.append($media);
-						$("#recent_urls").append($ru);
-					}
+					renderRecent(msg.Value);
 					break;
 			}
 		}
 	};
+
+	function renderRecent(items) {
+		$("#recent_urls").empty();
+		if (!items || items.length == 0) {
+			$("#recent").hide();
+			return;
+		}
+		$("#recent").show();
+		for (let i=0; i< items.length; i++) {
+			let artist = items[i].Artist;
+			let title = items[i].Title;
+			// let description = items[i].Description;
+			// if(description.length == 0) description = "n/a";
+			let $ru = $("<div>", {class: 'recent_url'});
+			let $cont = $("<div>", {class: 'media_meta'});
+			$cont.append($("<span>", {class: 'media_artist', text: artist}));
+			$cont.append($("<span>", { class: 'media_title', text: title }));
+			// let $description = $("<div>", { class: 'media_description', text: description });
+			// $cont.append($description);
+			$ru.click(function() {
+				$(this).closest(".recent_url").toggleClass("selected");
+				if( $(".recent_url.selected").length > 0 ) {
+					$("#controls").show();
+					$("#controls").addClass("fade");
+				} else {
+					$("#controls").removeClass("fade");
+					$("#controls").hide();
+				}
+				// $description.slideToggle().addClass('overflow_scroll');
+			});
+			$ru.append($cont);
+
+			let $media = $("<div>", {class: 'media'});
+			let $playButton = $("<svg>", {version: "2.0"}).append( $("<use>", {href: "#play-btn"}) );
+			let $mediaPlay = $("<div>", {class: 'stream_play', html: $playButton});
+			// 'refresh' play button content to allow SVG to display
+			$mediaPlay.html($mediaPlay.html());
+			$mediaPlay.data("stream_url", items[i].URL);
+			$mediaPlay.data("artist", artist);
+			$mediaPlay.data("title", title);
+			$mediaPlay.click(streamPlayClick);
+			$media.append($mediaPlay);
+			const progress = getMediaProgress(title, artist);
+			if (progress.duration > 0) {
+				const currentTime = new Date(progress.currentTime * 1000).toISOString().slice(11, 19);
+				const duration = new Date(progress.duration * 1000).toISOString().slice(11, 19);
+				let mediaProgressTxt = currentTime + " / " + duration + " - " + progress.percent.toFixed(0).padStart(3) + "%";
+				mediaProgressTxt = mediaProgressTxt.replaceAll(" ", "&nbsp;");
+				let $mediaProgress = $("<div>", { class: 'media_progress', html: mediaProgressTxt });
+				$media.append($mediaProgress);
+			}
+			$ru.append($media);
+			$("#recent_urls").append($ru);
+		}
+	}
 
 	function streamPlayClick(e) {
 		e.stopPropagation();
@@ -353,6 +358,18 @@ $(function(){
 		return reconnectFrequencySeconds * 1000;
 	});
 
+	async function loadRecent() {
+		try {
+			const response = await fetch(sseHost + "/recent");
+			if (!response.ok) {
+				throw new Error(`Response status: ${response.status}`);
+			}
+			renderRecent(await response.json());
+		} catch (error) {
+			console.error(error.message);
+		}
+	}
+
 	function setupEventSource () {
 		// never leave a previous connection open
 		if (evtSource) {
@@ -370,7 +387,7 @@ $(function(){
 			// Doing this only once avoids rebuilding the list on every reconnect.
 			if (!recentRequested) {
 				recentRequested = true;
-				fetch(sseHost + "/recent");
+				loadRecent();
 			}
 		};
 
