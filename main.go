@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -174,23 +175,22 @@ func main() {
 
 	mux.Handle("/sse", s)
 	mux.Handle("/dl", dlh)
-	mux.Handle("/recent", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/recent", func(w http.ResponseWriter, r *http.Request) {
 		recentURLs, err := GetRecentURLs(r.Context(), *webRoot, *outPath, *ffprobeCmd)
 		if err != nil {
 			logger.Error("GetRecentURLS error", "error", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
 		slog.Debug("getting recent urls", "url_count", len(recentURLs))
-		m := util.Msg{Key: "recent", Value: recentURLs}
-		j, _ := m.JSON()
-		sseM := &sse.Message{}
-		sseM.AppendData(string(j))
-		err = s.Publish(sseM)
-		if err != nil {
-			logger.Error("SSE publish error", "error", err)
-			return
+		if recentURLs == nil {
+			recentURLs = []recent{}
 		}
-	}))
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(recentURLs); err != nil {
+			logger.Error("recent encode error", "error", err)
+		}
+	})
 
 	slog.Info("starting cleanup routine...")
 	go fileCleanup(filepath.Join(*webRoot, *outPath), *expiry)
