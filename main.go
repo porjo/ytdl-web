@@ -84,6 +84,18 @@ func main() {
 				logger.Debug("sse session ended", "remote_addr", r.RemoteAddr)
 			}()
 
+			// Send the response headers immediately so the browser's EventSource
+			// fires onopen without waiting for the first published event.
+			w.Header().Set("Content-Type", "text/event-stream")
+			if f, ok := w.(interface{ Flush() error }); ok {
+				if err := f.Flush(); err != nil {
+					logger.Debug("sse header flush error", "error", err)
+					return nil, false
+				}
+			} else if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+
 			return []string{sse.DefaultTopic}, true
 		},
 	}
