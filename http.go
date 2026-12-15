@@ -87,7 +87,7 @@ func (dl *dlHandler) msgHandler(ctx context.Context, req Request) error {
 	}
 
 	if len(req.DeleteURLs) > 0 {
-		err := DeleteFiles(req.DeleteURLs, dl.WebRoot)
+		err := DeleteFiles(req.DeleteURLs, dl.WebRoot, dl.OutPath)
 		if err != nil {
 			return err
 		}

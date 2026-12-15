@@ -53,6 +53,7 @@ func RunCommandCh(ctx context.Context, command string, flags ...string) (chan st
 		err := cmd.Start()
 		if err != nil {
 			util.NonblockingChSend(errCh, err)
+			return
 		}
 
 		wg := sync.WaitGroup{}

@@ -135,12 +135,6 @@ func NewDownload(ctx context.Context, webroot, outPath string, sponsorBlock bool
 	}
 	dl.OutCh = make(chan util.Msg, 10)
 
-	go func() {
-		<-ctx.Done()
-		slog.Info("closing output channel")
-		close(dl.OutCh)
-	}()
-
 	return dl, nil
 }
 
@@ -239,10 +233,18 @@ func (yt *Download) download(ctx context.Context, id int64, outCh chan<- util.Ms
 
 	infoCheck := func() error {
 		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
 		count := 0
+		cmdOut := cmdOutCh
 		for {
 			select {
-			case line := <-cmdOutCh:
+			case <-ctx.Done():
+				return ctx.Err()
+			case line, ok := <-cmdOut:
+				if !ok {
+					cmdOut = nil
+					continue
+				}
 				misc := Misc{
 					Id:  id,
 					Msg: line,

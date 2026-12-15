@@ -67,6 +67,7 @@ func main() {
 	dl, err := ytworker.NewDownload(ctx, *webRoot, *outPath, *sponsorBlock, *sponsorBlockCats, *ytCmd, *maxProcessTime)
 	if err != nil {
 		slog.Error(err.Error())
+		os.Exit(1)
 	}
 	dispatcher := jobs.NewDispatcher(dl, 10)
 	go func() {
@@ -150,8 +151,8 @@ func main() {
 				if m.Key == ytworker.KeyCompleted {
 					// on completion, also send recent URLs
 					gruCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-					defer cancel()
 					recentURLs, err := GetRecentURLs(gruCtx, *webRoot, *outPath, *ffprobeCmd)
+					cancel()
 					if err != nil {
 						logger.Error("GetRecentURLS error", "error", err)
 						continue
@@ -236,7 +237,14 @@ func main() {
 	slog.Info("shutting down")
 	cancel()
 
-	if err := srv.Shutdown(ctx); err != nil {
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutdownCancel()
+	if err := s.Shutdown(shutdownCtx); err != nil {
+		if !errors.Is(err, context.Canceled) {
+			slog.Error("SSE shutdown error", "error", err)
+		}
+	}
+	if err := srv.Shutdown(shutdownCtx); err != nil {
 		if !errors.Is(err, context.Canceled) {
 			slog.Error("http server shutdown", "error", err)
 		}

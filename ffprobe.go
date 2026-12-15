@@ -27,7 +27,7 @@ type ffprobe struct {
 func runFFprobe(ctx context.Context, ffprobeCmd, filename string) (*ffprobe, error) {
 	args := []string{"-i", filename,
 		"-print_format", "json",
-		//		"-v", "quiet",
+		"-v", "quiet",
 		"-show_streams",
 		"-show_format",
 	}

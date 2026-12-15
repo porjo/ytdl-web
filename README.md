@@ -20,21 +20,25 @@ All command line parameters are optional.
 ```
 Usage of ./ytdl-web:
   -cmd string
-    	path to yt-dlp (default "/usr/bin/yt-dlp")
-  -expiry int
-    	expire downloaded content (seconds) (default 7200)
+        path to yt-dlp (default "/usr/bin/yt-dlp")
+  -debug
+        debug logging
+  -expiry duration
+        expire downloaded content (default 24h0m0s)
+  -ffprobe string
+        path to ffprobe (default "/usr/bin/ffprobe")
   -outPath string
-    	where to store downloaded files (relative to web root) (default "dl")
+        where to store downloaded files (relative to web root) (default "dl")
   -port int
-    	listen on this port (default 8080)
+        listen on this port (default 8080)
   -sponsorBlock
-    	enable SponsorBlock ad removal
+        enable SponsorBlock ad removal
   -sponsorBlockCategories string
-    	set SponsorBlock categories (comma separated) (default "sponsor")
-  -timeout int
-    	process timeout (seconds) (default 300)
+        set SponsorBlock categories (comma separated) (default "sponsor")
+  -timeout duration
+        maximum processing time (default 5m0s)
   -webRoot string
-    	web root directory (default "html")
+        web root directory (default "html")
 ```
 
 ### Install
