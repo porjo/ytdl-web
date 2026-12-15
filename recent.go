@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -57,14 +58,18 @@ func GetRecentURLs(ctx context.Context, webRoot, outPath string, ffProbeCmd stri
 	return recentURLs, nil
 }
 
-func DeleteFiles(urls []string, webRoot string) error {
-
+func DeleteFiles(urls []string, webRoot, outPath string) error {
+	baseDir := filepath.Join(webRoot, outPath)
 	for _, u := range urls {
-		path := filepath.Join(webRoot, u)
-		if err := os.Remove(path); err != nil {
+		fullPath := filepath.Join(webRoot, u)
+		rel, err := filepath.Rel(baseDir, fullPath)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("invalid file path: %q", u)
+		}
+		if err := os.Remove(fullPath); err != nil {
 			return err
 		}
-		slog.Info("file removed", "file", path)
+		slog.Info("file removed", "file", fullPath)
 	}
 	return nil
 }
