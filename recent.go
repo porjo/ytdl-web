@@ -11,12 +11,7 @@ import (
 	"time"
 )
 
-const (
-	cleanupInterval = 30 * time.Second
-
-	// maximum number of ffprobe processes to run concurrently
-	probeWorkers = 8
-)
+const cleanupInterval = 30 * time.Second
 
 type recent struct {
 	URL    string
@@ -79,7 +74,7 @@ func GetRecentURLs(ctx context.Context, webRoot, outPath string, ffProbeCmd stri
 	}
 
 	// Collect the candidate files first. Files whose metadata is already cached
-	// are resolved immediately; the rest are probed in parallel below.
+	// are resolved immediately; the rest are probed below.
 	recentURLs := make([]recent, 0, len(files))
 	type pending struct {
 		idx   int
@@ -124,54 +119,24 @@ func GetRecentURLs(ctx context.Context, webRoot, outPath string, ffProbeCmd stri
 		})
 	}
 
-	// Probe uncached files with a bounded worker pool so a cold cache costs
-	// roughly one ffprobe invocation rather than one per file in series.
-	if len(toProbe) > 0 {
-		var mu sync.Mutex
-		var wg sync.WaitGroup
-
-		jobs := make(chan pending)
-		workers := probeWorkers
-		if len(toProbe) < workers {
-			workers = len(toProbe)
+	// Probe uncached files serially.
+	for _, p := range toProbe {
+		if err := ctx.Err(); err != nil {
+			return recentURLs, err
 		}
-
-		for w := 0; w < workers; w++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				for p := range jobs {
-					ff, err := runFFprobe(ctx, ffProbeCmd, p.path)
-					if err != nil {
-						if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-							slog.Error("ffprobe ran too long and was cancelled", "error", err)
-						} else {
-							slog.Error("ffprobe error", "error", err)
-						}
-						continue
-					}
-					title, artist, _ := titleArtistDescription(ff)
-					recentCache.store(p.path, p.size, p.modTi, title, artist)
-
-					mu.Lock()
-					recentURLs[p.idx].Title = title
-					recentURLs[p.idx].Artist = artist
-					mu.Unlock()
-				}
-			}()
-		}
-
-		for _, p := range toProbe {
-			select {
-			case <-ctx.Done():
-				close(jobs)
-				wg.Wait()
-				return recentURLs, ctx.Err()
-			case jobs <- p:
+		ff, err := runFFprobe(ctx, ffProbeCmd, p.path)
+		if err != nil {
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+				slog.Error("ffprobe ran too long and was cancelled", "error", err)
+			} else {
+				slog.Error("ffprobe error", "error", err)
 			}
+			continue
 		}
-		close(jobs)
-		wg.Wait()
+		title, artist, _ := titleArtistDescription(ff)
+		recentCache.store(p.path, p.size, p.modTi, title, artist)
+		recentURLs[p.idx].Title = title
+		recentURLs[p.idx].Artist = artist
 	}
 
 	recentCache.prune(seen)
