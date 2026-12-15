@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -21,125 +20,39 @@ type recent struct {
 	Timestamp time.Time
 }
 
-// probeCache caches the result of running ffprobe on a file, keyed by path.
-// The cached value is only used while the file's size and mod time are unchanged,
-// so a file that is overwritten is re-probed.
-type probeCache struct {
-	sync.Mutex
-	entries map[string]probeEntry
-}
-
-type probeEntry struct {
-	title   string
-	artist  string
-	size    int64
-	modTime time.Time
-}
-
-var recentCache = &probeCache{entries: make(map[string]probeEntry)}
-
-// lookup returns a cached title/artist for the file, if the cache entry is
-// still valid for the given size and mod time.
-func (c *probeCache) lookup(path string, size int64, modTime time.Time) (title, artist string, ok bool) {
-	c.Lock()
-	defer c.Unlock()
-	e, ok := c.entries[path]
-	if !ok || e.size != size || !e.modTime.Equal(modTime) {
-		return "", "", false
-	}
-	return e.title, e.artist, true
-}
-
-func (c *probeCache) store(path string, size int64, modTime time.Time, title, artist string) {
-	c.Lock()
-	defer c.Unlock()
-	c.entries[path] = probeEntry{title: title, artist: artist, size: size, modTime: modTime}
-}
-
-// prune removes cache entries for files that no longer exist.
-func (c *probeCache) prune(keep map[string]struct{}) {
-	c.Lock()
-	defer c.Unlock()
-	for path := range c.entries {
-		if _, ok := keep[path]; !ok {
-			delete(c.entries, path)
-		}
-	}
-}
-
 func GetRecentURLs(ctx context.Context, webRoot, outPath string, ffProbeCmd string) ([]recent, error) {
+	recentURLs := make([]recent, 0)
+
 	files, err := os.ReadDir(filepath.Join(webRoot, outPath))
 	if err != nil {
 		return nil, err
 	}
 
-	// Collect the candidate files first. Files whose metadata is already cached
-	// are resolved immediately; the rest are probed below.
-	recentURLs := make([]recent, 0, len(files))
-	type pending struct {
-		idx   int
-		path  string
-		size  int64
-		modTi time.Time
-	}
-	var toProbe []pending
-	seen := make(map[string]struct{}, len(files))
-
 	for _, file := range files {
-		if file.IsDir() || file.Name() == ".README" || strings.HasSuffix(file.Name(), ".json") {
-			continue
-		}
+		if !file.IsDir() && file.Name() != ".README" && !strings.HasSuffix(file.Name(), ".json") {
+			ff, err := runFFprobe(ctx, ffProbeCmd, filepath.Join(webRoot, outPath, file.Name()))
+			if err != nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					slog.Error("ffprobe ran too long and was cancelled", "error", err)
 
-		fullPath := filepath.Join(webRoot, outPath, file.Name())
-		seen[fullPath] = struct{}{}
-
-		i, err := file.Info()
-		if err != nil {
-			slog.Info(err.Error())
-			continue
-		}
-
-		r := recent{
-			URL:       filepath.Join(outPath, file.Name()),
-			Timestamp: i.ModTime(),
-		}
-
-		if title, artist, ok := recentCache.lookup(fullPath, i.Size(), i.ModTime()); ok {
-			r.Title, r.Artist = title, artist
-			recentURLs = append(recentURLs, r)
-			continue
-		}
-
-		recentURLs = append(recentURLs, r)
-		toProbe = append(toProbe, pending{
-			idx:   len(recentURLs) - 1,
-			path:  fullPath,
-			size:  i.Size(),
-			modTi: i.ModTime(),
-		})
-	}
-
-	// Probe uncached files serially.
-	for _, p := range toProbe {
-		if err := ctx.Err(); err != nil {
-			return recentURLs, err
-		}
-		ff, err := runFFprobe(ctx, ffProbeCmd, p.path)
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				slog.Error("ffprobe ran too long and was cancelled", "error", err)
-			} else {
-				slog.Error("ffprobe error", "error", err)
+				} else {
+					slog.Error("ffprobe error", "error", err)
+				}
+				continue
 			}
-			continue
+			r := recent{}
+			r.URL = filepath.Join(outPath, file.Name())
+			//r.Title, r.Artist, r.Description = titleArtistDescription(ff)
+			r.Title, r.Artist, _ = titleArtistDescription(ff)
+			i, err := file.Info()
+			if err != nil {
+				slog.Info(err.Error())
+				continue
+			}
+			r.Timestamp = i.ModTime()
+			recentURLs = append(recentURLs, r)
 		}
-		title, artist, _ := titleArtistDescription(ff)
-		recentCache.store(p.path, p.size, p.modTi, title, artist)
-		recentURLs[p.idx].Title = title
-		recentURLs[p.idx].Artist = artist
 	}
-
-	recentCache.prune(seen)
 
 	return recentURLs, nil
 }
