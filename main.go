@@ -183,7 +183,6 @@ func main() {
 
 	mux := http.NewServeMux()
 
-	mux.HandleFunc("/dl/stream/", ServeStream(*webRoot))
 	mux.Handle("/", http.FileServer(http.Dir(*webRoot)))
 
 	mux.Handle("/sse", s)

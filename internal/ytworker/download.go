@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log/slog"
 	"net/url"
 	"os"
@@ -70,7 +69,6 @@ type YTInfo struct {
 	FileSize             int64
 	Extension            string        `json:"ext"`
 	SponsorBlockChapters []interface{} `json:"sponsorblock_chapters"`
-	AudioCodec           string        `json:"acodec"`
 }
 type Info struct {
 	Id     int64
@@ -210,14 +208,6 @@ func (yt *Download) download(ctx context.Context, id int64, outCh chan<- util.Ms
 			"--sponsorblock-remove", yt.sponsorBlockCats,
 		}...)
 	}
-	args = append(args, []string{
-		// re-encode mp3 to opus, leave opus as-is, otherwise remux to m4a (re-encode to aac)
-		"--audio-format", "mp3>opus/opus>opus/webm>opus/m4a",
-		// Use 32K bitrate.
-		// This only applies to mp3>opus conversion. Other input formats will retain original bitrate.
-		"--audio-quality", "32K",
-		//	"--postprocessor-args", `ExtractAudio:-compression_level 0`,  // fastest, lowest quality compression
-	}...)
 	args = append(args, url.String())
 
 	slog.Info("Running command", "command", append([]string{yt.ytCmd}, args...))
@@ -301,22 +291,6 @@ func (yt *Download) download(ctx context.Context, id int64, outCh chan<- util.Ms
 
 	m := util.Msg{Key: KeyInfo, Value: info}
 	outCh <- m
-
-	opusEncode := false
-
-	// output size of opus file as it gets written
-	if ytInfo.AudioCodec == "mp3" {
-		opusEncode = true
-	}
-
-	if opusEncode {
-		go func() {
-			err := getOpusFileSize(ctx, id, info, outCh, diskFileNameTmp+".opus", yt.outPath)
-			if err != nil {
-				slog.Error("getOpusFileSize error", "error", err)
-			}
-		}()
-	}
 
 	// var startDownload time.Time
 	var line string
@@ -403,20 +377,6 @@ loop:
 	}
 	finalFileName := finalFileNameNoExt + ext
 
-	if opusEncode {
-		fi, err := os.Stat(diskFileNameTmp2)
-		if err != nil {
-			return err
-		}
-		m := util.Msg{
-			Key: KeyUnknown,
-			Value: Misc{
-				Id:  id,
-				Msg: fmt.Sprintf("opus file size %.2f MB\n", float32(fi.Size())*1e-6),
-			},
-		}
-		outCh <- m
-	}
 	slog.Info("rename file", "src", diskFileNameTmp2, "dst", finalFileName)
 	err = os.Rename(diskFileNameTmp2, finalFileName)
 	if err != nil {
@@ -424,11 +384,8 @@ loop:
 	}
 
 	info.DownloadURL = filepath.Join(yt.outPath, filepath.Base(finalFileName))
-	// don't send link for opusEncode as that's handled in getOpusFileSize goroutine
-	if !opusEncode {
-		m := util.Msg{Key: KeyLinkStream, Value: info}
-		outCh <- m
-	}
+	m = util.Msg{Key: KeyLinkStream, Value: info}
+	outCh <- m
 
 	m = util.Msg{
 		Key: KeyCompleted,
@@ -467,77 +424,4 @@ func getYTProgress(v string) *Progress {
 		p.ETA = fmt.Sprintf("%v", time.Duration(eta)*time.Second)
 	}
 	return p
-}
-
-func getOpusFileSize(ctx context.Context, id int64, info Info, outCh chan<- util.Msg, filename, webPath string) error {
-	var startTime time.Time
-	streamURLSent := false
-
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-			opusFI, err := os.Stat(filename)
-			// abort on errors except for ErrNotExist
-			if err != nil {
-				if !errors.Is(err, fs.ErrNotExist) {
-					return fmt.Errorf("error getting stat on opus file '%s': %w", filename, err)
-				}
-				continue
-			}
-
-			// wait until we have some data before sending stream URL
-			if !streamURLSent && opusFI.Size() > 10000 {
-				info.DownloadURL = filepath.Join(webPath, "stream", "t", filepath.Base(filename))
-				m := util.Msg{Key: KeyLinkStream, Value: info}
-				outCh <- m
-				streamURLSent = true
-			}
-
-			if startTime.IsZero() {
-				startTime = time.Now()
-			}
-			if info.Extension == "mp3" {
-				mp3FI, err := os.Stat(strings.TrimSuffix(filename, filepath.Ext(filename)) + ".mp3")
-				if err == nil {
-					// Opus compression ratio from MP3 approximately 1:4
-					estTotal := mp3FI.Size() / 4
-					pct := (float32(opusFI.Size()) / float32(estTotal)) * 100
-					diff := time.Since(startTime)
-					etaStr := ""
-					if pct > 0 {
-						eta := time.Duration((float32(diff) / pct) * (100 - pct)).Round(time.Second)
-						etaStr = eta.String()
-					}
-					m := util.Msg{
-						Key: KeyInfo,
-						Value: Info{
-							Id:       id,
-							Artist:   info.Artist,
-							Title:    info.Title,
-							FileSize: estTotal,
-							Progress: Progress{
-								Pct:      pct,
-								FileSize: estTotal,
-								ETA:      etaStr,
-							},
-						},
-					}
-					outCh <- m
-				}
-			}
-			m := util.Msg{
-				Key: KeyUnknown,
-				Value: Misc{
-					Id:  id,
-					Msg: fmt.Sprintf("opus file size %.2f MB\n", float32(opusFI.Size())*1e-6),
-				},
-			}
-			outCh <- m
-		}
-	}
 }
