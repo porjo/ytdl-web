@@ -16,6 +16,9 @@ var progLast = null;
 var seekTimer = null;
 
 var trackId = null;
+var recentItems = [];
+var currentTrack = { url: "", title: "", artist: "" };
+var mediaSessionInitialized = false;
 
 //var lastPing = new Date();
 
@@ -170,6 +173,7 @@ $(function(){
 	};
 
 	function renderRecent(items) {
+		recentItems = items || [];
 		$("#recent_urls").empty();
 		if (!items || items.length == 0) {
 			$("#recent").hide();
@@ -240,6 +244,148 @@ $(function(){
 		return false
 	}
 
+	function mediaSessionSupported() {
+		return 'mediaSession' in navigator;
+	}
+
+	function updateMediaSessionMetadata() {
+		if (!mediaSessionSupported() || !('MediaMetadata' in window)) {
+			return;
+		}
+		const artworkUrl = new URL('icon.png', document.baseURI).href;
+		navigator.mediaSession.metadata = new MediaMetadata({
+			title: currentTrack.title || '',
+			artist: currentTrack.artist || '',
+			album: '2audio',
+			artwork: [
+				{ src: artworkUrl, sizes: '512x512', type: 'image/png' }
+			]
+		});
+	}
+
+	function updateMediaSessionPlaybackState() {
+		if (!mediaSessionSupported() || !player || !player.audio) {
+			return;
+		}
+		navigator.mediaSession.playbackState = player.audio.paused ? 'paused' : 'playing';
+	}
+
+	function updateMediaSessionPositionState() {
+		if (!mediaSessionSupported() || !('setPositionState' in navigator.mediaSession) || !player || !player.audio) {
+			return;
+		}
+		const audio = player.audio;
+		const duration = audio.duration;
+		if (!Number.isFinite(duration) || duration <= 0) {
+			return;
+		}
+		const position = Math.min(Math.max(audio.currentTime || 0, 0), duration);
+		const playbackRate = audio.playbackRate > 0 ? audio.playbackRate : 1;
+		try {
+			navigator.mediaSession.setPositionState({
+				duration: duration,
+				playbackRate: playbackRate,
+				position: position
+			});
+		} catch (e) {
+			console.log("MediaSession setPositionState error:", e.message);
+		}
+	}
+
+	function setMediaSessionActionHandler(action, handler) {
+		try {
+			navigator.mediaSession.setActionHandler(action, handler);
+		} catch (e) {
+			console.log('MediaSession action "' + action + '" is not supported');
+		}
+	}
+
+	function playRecentOffset(offset) {
+		if (!recentItems || recentItems.length === 0) {
+			return;
+		}
+		let idx = recentItems.findIndex((item) => item.URL === currentTrack.url);
+		if (idx === -1) {
+			idx = recentItems.findIndex((item) => item.Title === currentTrack.title && item.Artist === currentTrack.artist);
+		}
+		if (idx === -1) {
+			idx = offset > 0 ? -1 : recentItems.length;
+		}
+		const nextIdx = idx + offset;
+		if (nextIdx < 0 || nextIdx >= recentItems.length) {
+			return;
+		}
+		const item = recentItems[nextIdx];
+		$("#playa").show();
+		updatePlayer(item.URL, item.Title, item.Artist, true);
+	}
+
+	function initMediaSession() {
+		if (!mediaSessionSupported() || mediaSessionInitialized) {
+			return;
+		}
+		mediaSessionInitialized = true;
+
+		// Shikwasa installs its own partial Media Session handlers when play() resolves.
+		// Take over the session so our metadata, state and handlers aren't overwritten.
+		if (typeof player.initMediaSession === 'function') {
+			player.initMediaSession = function () {};
+		}
+
+		setMediaSessionActionHandler('play', () => { player.play(); });
+		setMediaSessionActionHandler('pause', () => { player.pause(); });
+		setMediaSessionActionHandler('stop', () => {
+			player.pause();
+			player.seek(0);
+		});
+		setMediaSessionActionHandler('seekbackward', (details) => {
+			const offset = details.seekOffset || 10;
+			player.seek(player.currentTime - offset);
+			updateMediaSessionPositionState();
+		});
+		setMediaSessionActionHandler('seekforward', (details) => {
+			const offset = details.seekOffset || 10;
+			player.seek(player.currentTime + offset);
+			updateMediaSessionPositionState();
+		});
+		setMediaSessionActionHandler('seekto', (details) => {
+			if (typeof details.seekTime === 'number') {
+				player.seek(details.seekTime);
+				updateMediaSessionPositionState();
+			}
+		});
+		setMediaSessionActionHandler('previoustrack', () => { playRecentOffset(-1); });
+		setMediaSessionActionHandler('nexttrack', () => { playRecentOffset(1); });
+
+		player.on('play', () => {
+			updateMediaSessionMetadata();
+			updateMediaSessionPlaybackState();
+			updateMediaSessionPositionState();
+		});
+		player.on('playing', () => {
+			updateMediaSessionMetadata();
+			updateMediaSessionPlaybackState();
+			updateMediaSessionPositionState();
+		});
+		player.on('pause', () => {
+			updateMediaSessionPlaybackState();
+			updateMediaSessionPositionState();
+		});
+		player.on('loadedmetadata', () => {
+			updateMediaSessionMetadata();
+			updateMediaSessionPositionState();
+		});
+		player.on('durationchange', updateMediaSessionPositionState);
+		player.on('seeked', updateMediaSessionPositionState);
+		player.on('ratechange', updateMediaSessionPositionState);
+		player.on('ended', () => {
+			updateMediaSessionPlaybackState();
+			updateMediaSessionPositionState();
+		});
+
+		updateMediaSessionMetadata();
+	}
+
 	function getMediaProgress(title, artist) {
 		let trackId = "ytdl-" + title + " - " + artist;
 		let obj = JSON.parse(localStorage.getItem(trackId))
@@ -253,6 +399,7 @@ $(function(){
 	function updatePlayer(url, title, artist, autoplay=false) {
 
 		trackId =  "ytdl-" + title + " - " + artist;
+		currentTrack = { url: url, title: title, artist: artist };
 		document.title = trackId;
 
 		if( player === null ) {
@@ -266,6 +413,8 @@ $(function(){
 				speedOptions: [1.0, 1.1, 1.2],
 				download: true
 			});
+
+			initMediaSession();
 
 			player.on('loadedmetadata', (e) => {
 				let obj = JSON.parse(localStorage.getItem(trackId))
@@ -281,6 +430,7 @@ $(function(){
 					if (isPlaying()) {
 						let o = { currentTime: player.currentTime, duration: player.duration, timestamp: new Date().getTime(), playbackRate: player.playbackRate }
 						localStorage.setItem(trackId, JSON.stringify(o));
+						updateMediaSessionPositionState();
 					}
 				}, 2000);
 			});
@@ -296,6 +446,8 @@ $(function(){
 				artist: artist,
 				src: url
 			});
+			updateMediaSessionMetadata();
+			updateMediaSessionPlaybackState();
 		}
 
 		if(autoplay) {
