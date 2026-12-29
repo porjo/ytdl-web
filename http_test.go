@@ -1,12 +1,15 @@
 package main
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/porjo/ytdl-web/internal/jobs"
 )
 
 func testHandler() *dlHandler {
@@ -88,5 +91,28 @@ func TestServeHTTPRejectsBadRequests(t *testing.T) {
 				t.Fatalf("status = %d, want %d; body = %q", rec.Code, tt.wantStatus, rec.Body.String())
 			}
 		})
+	}
+}
+
+type noopWorker struct{}
+
+func (noopWorker) Work(*jobs.Job) {}
+
+func TestServeHTTPReturnsTooManyRequestsWhenQueueFull(t *testing.T) {
+	dispatcher := jobs.NewDispatcher(noopWorker{}, 1, 1)
+	if err := dispatcher.Enqueue(context.Background(), &jobs.Job{Payload: "https://example.com/one"}); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := testHandler()
+	handler.Dispatcher = dispatcher
+	req := httptest.NewRequest(http.MethodPost, "/dl", strings.NewReader(`{"url":"https://example.com/two"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want %d; body = %q", rec.Code, http.StatusTooManyRequests, rec.Body.String())
 	}
 }
