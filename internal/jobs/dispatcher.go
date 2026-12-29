@@ -16,6 +16,7 @@ type Dispatcher struct {
 	workerPool chan struct{} // Semaphore for limiting concurrent worker goroutines.
 	jobQueue   chan *Job     // Channel for queuing incoming jobs.
 	worker     Worker        // Worker interface for processing jobs.
+	done       chan struct{}
 }
 
 // NewDispatcher creates a new instance of a job dispatcher with the given parameters.
@@ -24,12 +25,14 @@ func NewDispatcher(worker Worker, maxWorkers int) *Dispatcher {
 		workerPool: make(chan struct{}, maxWorkers), // Buffered channel acting as a workerPool. Use empty struct to minimize the memory allocation
 		jobQueue:   make(chan *Job),
 		worker:     worker,
+		done:       make(chan struct{}),
 	}
 }
 
 // Start initiates the dispatcher to begin processing jobs.
 // The dispatcher stops when it receives a value from `ctx.Done`.
 func (d *Dispatcher) Start(ctx context.Context) {
+	defer close(d.done)
 
 	var wg sync.WaitGroup
 
@@ -55,6 +58,11 @@ func (d *Dispatcher) Start(ctx context.Context) {
 			}(job)
 		}
 	}
+}
+
+// Done is closed once Start has returned and all active jobs have finished.
+func (d *Dispatcher) Done() <-chan struct{} {
+	return d.done
 }
 
 // Enqueue puts a job into the queue.

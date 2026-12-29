@@ -14,6 +14,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/porjo/ytdl-web/internal/jobs"
@@ -77,7 +78,10 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	signalCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+	ctx, cancel := context.WithCancel(signalCtx)
+	defer cancel()
 
 	dl, err := ytworker.NewDownload(ctx, *webRoot, *outPath, *sponsorBlock, *sponsorBlockCats, *ytCmd, *maxProcessTime)
 	if err != nil {
@@ -126,6 +130,7 @@ func main() {
 		defer logger.Debug("downloader outCh read loop, done")
 
 		pingTick := time.NewTicker(5 * time.Second)
+		defer pingTick.Stop()
 
 		lastInfo := time.Now()
 
@@ -141,10 +146,8 @@ func main() {
 					Type: pingType,
 				}
 				sseM.AppendData("ping")
-				err = s.Publish(sseM)
-				if err != nil {
+				if err := s.Publish(sseM); err != nil {
 					logger.Error("SSE publish error", "error", err)
-					return
 				}
 			case m, open := <-dl.OutCh:
 				if !open {
@@ -159,28 +162,40 @@ func main() {
 					lastInfo = time.Now()
 				}
 
+				j, err := m.JSON()
+				if err != nil {
+					logger.Error("SSE message marshal error", "key", m.Key, "error", err)
+					continue
+				}
 				sseM := &sse.Message{}
-				j, _ := m.JSON()
 				sseM.AppendData(string(j))
+				if err := s.Publish(sseM); err != nil {
+					logger.Error("SSE publish error", "error", err)
+				}
 
 				if m.Key == ytworker.KeyCompleted {
-					// on completion, also send recent URLs
-					gruCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+					// On completion, also send recent URLs. The completion
+					// event has already been published, so a recent-list
+					// failure cannot leave the client waiting forever.
+					gruCtx, cancelRecent := context.WithTimeout(ctx, 10*time.Second)
 					recentURLs, err := GetRecentURLs(gruCtx, *webRoot, *outPath, *ffprobeCmd)
-					cancel()
+					cancelRecent()
 					if err != nil {
-						logger.Error("GetRecentURLS error", "error", err)
+						logger.Error("GetRecentURLs error", "error", err)
 						continue
 					}
-					m := util.Msg{Key: "recent", Value: recentURLs}
-					j, _ = m.JSON()
+					recentMsg := util.Msg{Key: "recent", Value: recentURLs}
+					j, err := recentMsg.JSON()
+					if err != nil {
+						logger.Error("recent message marshal error", "error", err)
+						continue
+					}
 					logger.Debug("recent", "json", string(j))
-					sseM.AppendData(string(j))
-				}
-				err = s.Publish(sseM)
-				if err != nil {
-					logger.Error("SSE publish error", "error", err)
-					continue
+					recentSSE := &sse.Message{}
+					recentSSE.AppendData(string(j))
+					if err := s.Publish(recentSSE); err != nil {
+						logger.Error("SSE publish error", "error", err)
+					}
 				}
 			}
 		}
@@ -234,22 +249,22 @@ func main() {
 	srv.Protocols.SetHTTP1(true)
 	srv.Protocols.SetUnencryptedHTTP2(true)
 
+	serverErr := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil {
-			if !errors.Is(err, http.ErrServerClosed) {
-				slog.Error("http server listen", "error", err)
-			}
-		}
+		serverErr <- srv.ListenAndServe()
 	}()
 
-	// Setting up signal capturing
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt)
-
-	// Waiting for SIGINT (kill -2)
-	<-stop
-	slog.Info("shutting down")
-	cancel()
+	exitCode := 0
+	select {
+	case <-ctx.Done():
+		slog.Info("shutting down")
+	case err := <-serverErr:
+		if !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("http server listen", "error", err)
+			exitCode = 1
+		}
+		cancel()
+	}
 
 	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutdownCancel()
@@ -264,8 +279,14 @@ func main() {
 		}
 	}
 
-	// wait a bit for things to settle
-	time.Sleep(time.Second)
+	select {
+	case <-dispatcher.Done():
+	case <-shutdownCtx.Done():
+		slog.Error("timed out waiting for dispatcher")
+	}
 
 	slog.Info("Exiting")
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
 }
