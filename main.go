@@ -40,6 +40,15 @@ func denyHiddenPaths(next http.Handler) http.Handler {
 	})
 }
 
+func writeDeadlineMiddleware(next http.Handler, timeout time.Duration) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/sse" {
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout))
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func main() {
 
 	ytCmd := flag.String("cmd", "/usr/bin/yt-dlp", "path to yt-dlp")
@@ -89,7 +98,7 @@ func main() {
 		os.Exit(1)
 	}
 	recentStore := NewRecentStore(*ffprobeCmd)
-	dispatcher := jobs.NewDispatcher(dl, 10)
+	dispatcher := jobs.NewDispatcher(dl, 10, 20)
 	go func() {
 		slog.Info("starting job dispatcher")
 		dispatcher.Start(ctx)
@@ -219,6 +228,11 @@ func main() {
 	mux.Handle("/sse", s)
 	mux.Handle("/dl", dlh)
 	mux.HandleFunc("/recent", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		recentURLs, err := recentStore.Get(r.Context(), *webRoot, *outPath)
 		if err != nil {
 			logger.Error("GetRecentURLS error", "error", err)
@@ -241,10 +255,13 @@ func main() {
 	slog.Info("listening on port", "port", *port)
 
 	srv := &http.Server{
-		Addr:         fmt.Sprintf(":%d", *port),
-		ReadTimeout:  5 * time.Second,
-		WriteTimeout: HTTPWriteTimeout,
-		Handler:      mux,
+		Addr:              fmt.Sprintf(":%d", *port),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		// Write deadlines are set per request below so SSE streams are not
+		// terminated by a global timeout.
+		Handler: writeDeadlineMiddleware(mux, HTTPWriteTimeout),
 	}
 	srv.Protocols = new(http.Protocols)
 	srv.Protocols.SetHTTP1(true)

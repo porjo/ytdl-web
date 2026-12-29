@@ -18,8 +18,7 @@ import (
 )
 
 const (
-	// FIXME: need a better way of detecting and timing out slow clients
-	// http response deadline (slow reading clients)
+	// HTTP response deadline for non-SSE responses (slow reading clients)
 	HTTPWriteTimeout = 1800 * time.Second
 
 	// default content expiry in seconds
@@ -88,9 +87,16 @@ func (dl *dlHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		logger.Error("msgHandler error", "error", err)
 		status := http.StatusInternalServerError
 		message := "request failed"
-		if errors.Is(err, errInvalidRequest) {
+		switch {
+		case errors.Is(err, errInvalidRequest):
 			status = http.StatusBadRequest
 			message = err.Error()
+		case errors.Is(err, jobs.ErrQueueFull):
+			status = http.StatusTooManyRequests
+			message = "job queue is full, try again later"
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+			status = http.StatusServiceUnavailable
+			message = "request cancelled"
 		}
 		http.Error(w, message, status)
 		return
@@ -116,7 +122,9 @@ func (dl *dlHandler) msgHandler(ctx context.Context, req Request) error {
 			return fmt.Errorf("%w: %v", errInvalidRequest, err)
 		}
 		job := &jobs.Job{Payload: u.String()}
-		dl.Dispatcher.Enqueue(job)
+		if err := dl.Dispatcher.Enqueue(ctx, job); err != nil {
+			return err
+		}
 	}
 
 	return nil
