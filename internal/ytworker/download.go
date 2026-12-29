@@ -35,9 +35,6 @@ const (
 	KeyInfo       = "info"
 	KeyError      = "error"
 	KeyLinkStream = "link_stream"
-
-	// temporary directory relative to output directory
-	tmpDir = "t"
 )
 
 var (
@@ -94,7 +91,7 @@ type Misc struct {
 }
 
 type Download struct {
-	sync.RWMutex
+	finalizeMu sync.Mutex
 
 	OutCh chan util.Msg
 
@@ -113,8 +110,8 @@ func NewDownload(ctx context.Context, webroot, outPath string, sponsorBlock bool
 
 	outPathFull := filepath.Join(webroot, outPath)
 
-	// create tmp dir (and output path if necessary)
-	if err := os.MkdirAll(filepath.Join(outPathFull, tmpDir), os.ModePerm); err != nil {
+	// create output path if necessary
+	if err := os.MkdirAll(outPathFull, 0o755); err != nil {
 		return nil, err
 	}
 
@@ -167,9 +164,17 @@ func (yt *Download) Work(j *jobs.Job) {
 
 func (yt *Download) download(ctx context.Context, id int64, outCh chan<- util.Msg, url *url.URL) error {
 
+	// Each job gets a private temporary directory on the same filesystem as
+	// the output directory, so concurrent or repeated downloads cannot collide.
+	jobDir, err := os.MkdirTemp(filepath.Join(yt.webRoot, yt.outPath), ".tmp-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(jobDir)
+
 	// filename is md5 sum of URL
 	urlSum := md5.Sum([]byte(url.String()))
-	diskFileNameTmp := filepath.Join(yt.webRoot, yt.outPath, "t", "ytdl-"+fmt.Sprintf("%x", urlSum))
+	diskFileNameTmp := filepath.Join(jobDir, "ytdl-"+fmt.Sprintf("%x", urlSum))
 
 	slog.Info("Fetching url", "url", url.String())
 	args := []string{
@@ -370,17 +375,13 @@ loop:
 		sanitizedTitle = sanitizedTitle[:100]
 	}
 
-	finalFileNameNoExt := filepath.Join(yt.webRoot, yt.outPath, sanitizedTitle)
-
 	ext := path.Ext(diskFileNameTmp2)
 	// rename .opus to .oga. It's already an OGG container and most clients prefer .oga extension.
 	if ext == ".opus" {
 		ext = ".oga"
 	}
-	finalFileName := finalFileNameNoExt + ext
 
-	slog.Info("rename file", "src", diskFileNameTmp2, "dst", finalFileName)
-	err = os.Rename(diskFileNameTmp2, finalFileName)
+	finalFileName, err := yt.moveToOutput(diskFileNameTmp2, sanitizedTitle, ext)
 	if err != nil {
 		return err
 	}
@@ -399,6 +400,36 @@ loop:
 	outCh <- m
 
 	return nil
+}
+
+// moveToOutput moves a completed download into the output directory without
+// overwriting an existing file. Concurrent finalizations are serialized so
+// two jobs cannot choose the same destination.
+func (yt *Download) moveToOutput(src, baseName, ext string) (string, error) {
+	yt.finalizeMu.Lock()
+	defer yt.finalizeMu.Unlock()
+
+	outDir := filepath.Join(yt.webRoot, yt.outPath)
+	for i := 1; i <= 1000; i++ {
+		name := baseName
+		if i > 1 {
+			name = fmt.Sprintf("%s-%d", baseName, i)
+		}
+		dst := filepath.Join(outDir, name+ext)
+		_, err := os.Stat(dst)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+		slog.Info("rename file", "src", src, "dst", dst)
+		if err := os.Rename(src, dst); err != nil {
+			return "", err
+		}
+		return dst, nil
+	}
+	return "", fmt.Errorf("unable to find available filename for %q", baseName+ext)
 }
 
 func getYTProgress(v string) *Progress {
