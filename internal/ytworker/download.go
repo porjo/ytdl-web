@@ -144,22 +144,33 @@ func (yt *Download) Work(j *jobs.Job) {
 	url, err := ValidateURL(j.Payload)
 	if err != nil {
 		slog.Error("invalid job URL", "url", j.Payload, "error", err)
-		yt.OutCh <- util.Msg{Key: KeyError, Value: Misc{Id: id, Msg: err.Error()}}
+		yt.emitFinal(util.Msg{Key: KeyError, Value: Misc{Id: id, Msg: err.Error()}})
 		return
 	}
 
-	err = yt.download(ctx, id, yt.OutCh, url)
-	if err != nil {
+	if err := yt.download(ctx, id, yt.OutCh, url); err != nil {
 		slog.Error("download() error", "error", err)
-		val := Misc{
-			Id:  id,
-			Msg: err.Error(),
-		}
-		m := util.Msg{Key: KeyError, Value: val}
-		yt.OutCh <- m
-		return
+		yt.emitFinal(util.Msg{Key: KeyError, Value: Misc{Id: id, Msg: err.Error()}})
 	}
+}
 
+// emitFinal delivers a terminal message even if the job context has expired.
+func (yt *Download) emitFinal(m util.Msg) {
+	select {
+	case yt.OutCh <- m:
+	case <-yt.ctx.Done():
+	case <-time.After(5 * time.Second):
+		slog.Warn("timed out sending job result")
+	}
+}
+
+func sendMsg(ctx context.Context, ch chan<- util.Msg, m util.Msg) error {
+	select {
+	case ch <- m:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (yt *Download) download(ctx context.Context, id int64, outCh chan<- util.Msg, url *url.URL) error {
@@ -218,12 +229,9 @@ func (yt *Download) download(ctx context.Context, id int64, outCh chan<- util.Ms
 	args = append(args, "--", url.String())
 
 	slog.Info("Running command", "command", append([]string{yt.ytCmd}, args...))
-	cmdOutCh, cmdErrCh, err := command.RunCommandCh(ctx, yt.ytCmd, args...)
+	cmdOutCh, cmdDoneCh, err := command.RunCommandCh(ctx, yt.ytCmd, args...)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
-			slog.Warn("command terminated due to cancelled context")
-		}
-		return err
+		return fmt.Errorf("unable to start yt-dlp: %w", err)
 	}
 
 	infoFileName := diskFileNameTmp + ".info.json"
@@ -233,6 +241,7 @@ func (yt *Download) download(ctx context.Context, id int64, outCh chan<- util.Ms
 		defer ticker.Stop()
 		count := 0
 		cmdOut := cmdOutCh
+		cmdDone := cmdDoneCh
 		for {
 			select {
 			case <-ctx.Done():
@@ -242,12 +251,22 @@ func (yt *Download) download(ctx context.Context, id int64, outCh chan<- util.Ms
 					cmdOut = nil
 					continue
 				}
-				misc := Misc{
-					Id:  id,
-					Msg: line,
+				m := util.Msg{Key: KeyUnknown, Value: Misc{Id: id, Msg: line}}
+				if err := sendMsg(ctx, outCh, m); err != nil {
+					return err
 				}
-				m := util.Msg{Key: KeyUnknown, Value: misc}
-				outCh <- m
+			case cmdErr, ok := <-cmdDone:
+				if !ok {
+					cmdDone = nil
+					continue
+				}
+				if cmdErr != nil {
+					return fmt.Errorf("yt-dlp failed: %w", cmdErr)
+				}
+				if _, err := os.Stat(infoFileName); err == nil {
+					return nil
+				}
+				return fmt.Errorf("yt-dlp exited before writing info file")
 			case <-ticker.C:
 				_, err := os.Stat(infoFileName)
 				if err == nil {
@@ -263,20 +282,18 @@ func (yt *Download) download(ctx context.Context, id int64, outCh chan<- util.Ms
 		}
 	}
 
-	err = infoCheck()
-	if err != nil {
+	if err := infoCheck(); err != nil {
 		return err
 	}
 
 	raw, err := os.ReadFile(infoFileName)
 	if err != nil {
-		return fmt.Errorf("info file read error: %s", err)
+		return fmt.Errorf("info file read error: %w", err)
 	}
 
 	var ytInfo YTInfo
-	err = json.Unmarshal(raw, &ytInfo)
-	if err != nil {
-		return fmt.Errorf("info file json unmarshal error: %s", err)
+	if err := json.Unmarshal(raw, &ytInfo); err != nil {
+		return fmt.Errorf("info file json unmarshal error: %w", err)
 	}
 
 	var info Info
@@ -296,31 +313,35 @@ func (yt *Download) download(ctx context.Context, id int64, outCh chan<- util.Ms
 		return fmt.Errorf("filesize %d too large", info.FileSize)
 	}
 
-	m := util.Msg{Key: KeyInfo, Value: info}
-	outCh <- m
+	if err := sendMsg(ctx, outCh, util.Msg{Key: KeyInfo, Value: info}); err != nil {
+		return err
+	}
 
-	// var startDownload time.Time
-	var line string
-	var open bool
-loop:
-	for {
+	outChOpen := true
+	doneOpen := true
+	var waitErr error
+	for outChOpen || doneOpen {
 		select {
 		case <-ctx.Done():
-			slog.Info("download, context done")
-			return nil
-		case err, open := <-cmdErrCh:
+			return ctx.Err()
+		case cmdErr, open := <-cmdDoneCh:
 			if !open {
-				break loop
+				doneOpen = false
+				cmdDoneCh = nil
+				continue
 			}
-			return err
-		case line, open = <-cmdOutCh:
+			waitErr = cmdErr
+		case line, open := <-cmdOutCh:
 			if !open {
-				break loop
+				outChOpen = false
+				cmdOutCh = nil
+				continue
 			}
 
 			p := getYTProgress(line)
+			var m util.Msg
 			if p != nil {
-				m := util.Msg{
+				m = util.Msg{
 					Key: KeyInfo,
 					Value: Info{
 						Id:       id,
@@ -330,21 +351,20 @@ loop:
 						Progress: *p,
 					},
 				}
-				outCh <- m
 			} else {
-				misc := Misc{
-					Id:  id,
-					Msg: line,
-				}
-				m := util.Msg{Key: KeyUnknown, Value: misc}
-				outCh <- m
+				m = util.Msg{Key: KeyUnknown, Value: Misc{Id: id, Msg: line}}
+			}
+			if err := sendMsg(ctx, outCh, m); err != nil {
+				return err
 			}
 		}
 	}
 
-	// if we got here, then command completed successfully
+	if waitErr != nil {
+		return fmt.Errorf("yt-dlp failed: %w", waitErr)
+	}
 
-	// yt-dlp writes it's final output filename to a temporary file. Read that back
+	// yt-dlp writes its final output filename to a temporary file. Read that back.
 	diskFileNameTmp2b, err := os.ReadFile(diskFileNameTmp + ".ext")
 	if err != nil {
 		return err
@@ -387,19 +407,17 @@ loop:
 	}
 
 	info.DownloadURL = filepath.Join(yt.outPath, filepath.Base(finalFileName))
-	m = util.Msg{Key: KeyLinkStream, Value: info}
-	outCh <- m
+	if err := sendMsg(ctx, outCh, util.Msg{Key: KeyLinkStream, Value: info}); err != nil {
+		return err
+	}
 
-	m = util.Msg{
+	return sendMsg(ctx, outCh, util.Msg{
 		Key: KeyCompleted,
 		Value: Misc{
 			Id:  id,
 			Msg: "",
 		},
-	}
-	outCh <- m
-
-	return nil
+	})
 }
 
 // moveToOutput moves a completed download into the output directory without
@@ -434,27 +452,43 @@ func (yt *Download) moveToOutput(src, baseName, ext string) (string, error) {
 
 func getYTProgress(v string) *Progress {
 	matches := ytProgressRe.FindStringSubmatch(v)
+	if len(matches) != 5 {
+		return nil
+	}
 
-	//slog.Debug("yt progress matches", "matches", matches)
+	downloaded, err := strconv.ParseInt(matches[1], 10, 64)
+	if err != nil {
+		return nil
+	}
 
-	var p *Progress
-	if len(matches) == 5 {
-		p = new(Progress)
-		downloaded, _ := strconv.Atoi(matches[1])
-		var total int64
-		// if total_bytes is missing, try total_bytes_estimate
-		if matches[2] != "NA" {
-			total, _ = strconv.ParseInt(matches[2], 10, 64)
-		} else {
-			// for some reason we get decimal for the estimated bytes
-			totalf, _ := strconv.ParseFloat(matches[3], 64)
-			// don't care about loss of precision
-			total = int64(totalf)
+	var total int64
+	if matches[2] != "NA" {
+		total, err = strconv.ParseInt(matches[2], 10, 64)
+		if err != nil {
+			return nil
 		}
-		eta, _ := strconv.Atoi(matches[4])
-		p.Pct = float32(downloaded) / float32(total) * 100.0
-		p.FileSize = total
-		p.ETA = fmt.Sprintf("%v", time.Duration(eta)*time.Second)
+	} else {
+		// for some reason we get decimal for the estimated bytes
+		totalf, err := strconv.ParseFloat(matches[3], 64)
+		if err != nil {
+			return nil
+		}
+		total = int64(totalf)
+	}
+	if total <= 0 {
+		return nil
+	}
+
+	p := &Progress{FileSize: total}
+	p.Pct = float32(downloaded) / float32(total) * 100.0
+	if p.Pct > 100 {
+		p.Pct = 100
+	}
+	if p.Pct < 0 {
+		p.Pct = 0
+	}
+	if eta, err := strconv.ParseInt(matches[4], 10, 64); err == nil {
+		p.ETA = (time.Duration(eta) * time.Second).String()
 	}
 	return p
 }
