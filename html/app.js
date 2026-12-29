@@ -3,13 +3,10 @@
 var reconnectFrequencySeconds = 1; // doubles every retry
 var evtSource;
 
-var sseHost = window.location.protocol + "//" + window.location.host;
-if(window.location.pathname !== "/") {
-	sseHost += window.location.pathname;
+var baseUrl = new URL("./", document.baseURI);
+function apiUrl(path) {
+	return new URL(path.replace(/^\//, ""), baseUrl).toString();
 }
-sseHost = sseHost.replace(/\/$/, "");
-
-console.log("sseHost", sseHost);
 
 var player = null;
 var progLast = null;
@@ -23,17 +20,40 @@ var mediaSessionInitialized = false;
 //var lastPing = new Date();
 
 async function postData (data) {
-	try {
-		const response = await fetch(sseHost + "/dl", {
-			method: "POST",
-			headers: { "Content-Type": "application/json" },
-			body: JSON.stringify(data)
-		});
-		if (!response.ok) {
-			throw new Error(`Response status: ${response.status}`);
+	const response = await fetch(apiUrl("/dl"), {
+		method: "POST",
+		headers: { "Content-Type": "application/json" },
+		body: JSON.stringify(data)
+	});
+	if (!response.ok) {
+		let message = `Response status: ${response.status}`;
+		try {
+			const body = (await response.text()).trim();
+			if (body) {
+				message = body;
+			}
+		} catch (e) {
+			// keep the status message
 		}
-	} catch (error) {
-		console.error(error.message);
+		throw new Error(message);
+	}
+}
+
+function storageGetJSON(key) {
+	try {
+		const raw = localStorage.getItem(key);
+		return raw ? JSON.parse(raw) : null;
+	} catch (e) {
+		console.warn("Unable to read local storage", key, e);
+		return null;
+	}
+}
+
+function storageSetJSON(key, value) {
+	try {
+		localStorage.setItem(key, JSON.stringify(value));
+	} catch (e) {
+		console.warn("Unable to write local storage", key, e);
 	}
 }
 
@@ -52,38 +72,57 @@ $(function(){
 
 	$("#url").on('paste', function(e) {
 		let data = e.originalEvent.clipboardData.getData('Text');
-		searchParams.set('url', encodeURI(data));
+		searchParams.set('url', data);
 		url.search = searchParams;
 		window.history.pushState('newUrl', '', url);
 	});
 
-	$("#go-button").click(function () {
+	function showClientError(message) {
+		$("#output").show();
+		let $job = $('<div>', { class: 'job' });
+		$('<div>', { class: 'status' }).text("Error: " + message).appendTo($job);
+		$job.prependTo('#output');
+	}
+
+	$("#go-button").click(async function () {
+		let $url = $("#url");
+		let inputURL = $url.val().trim();
+		if (!inputURL) {
+			return;
+		}
 		$("#spinner").show();
 		$("#progress-bar > span").css("width", "0%")
 			.text("0%");
-		let $url = $("#url");
-		postData({ url: $url.val() });
-		$("#status").prepend("Requesting URL " + url + "\n");
-		$url.val('');
-		//$(this).prop('disabled', true);
+		try {
+			await postData({ url: inputURL });
+			$url.val('');
+		} catch (error) {
+			$("#spinner").hide();
+			showClientError(error.message);
+		}
 	});
 
 	$("#searchbox span").click(function() {
 		$("#url").val('');
 	});
 
-	$("#recent_header #controls").click(function() {
+	$("#recent_header #controls").click(async function() {
+		let $selected = $(".recent_url.selected");
 		let urls = [];
-		$(".recent_url.selected").each(function() {
+		$selected.each(function() {
 			urls.push($(this).find(".stream_play").data("stream_url"));
-			$(this).remove();
 		});
 
-		if( urls.length > 0 ) {
-			let param = {delete_urls: urls};
-			postData(param);
+		if (urls.length > 0) {
+			try {
+				await postData({ delete_urls: urls });
+				$selected.remove();
+				$("#controls").hide();
+				loadRecent();
+			} catch (error) {
+				showClientError(error.message);
+			}
 		}
-		$("#controls").hide();
 	});
 
 	function updateJob (msg) {
@@ -135,8 +174,14 @@ $(function(){
 
 	function msgHandler(json) {
 		//console.log("msgHandler", json);
-		let msg = JSON.parse(json);
-		if( 'Key' in msg ) {
+		let msg;
+		try {
+			msg = JSON.parse(json);
+		} catch (e) {
+			console.error("Unable to parse SSE message", e);
+			return;
+		}
+		if (msg && 'Key' in msg) {
 			switch (msg.Key) {
 				case 'error':
 					$("#output").show();
@@ -215,7 +260,7 @@ $(function(){
 			$mediaPlay.data("title", title);
 			$mediaPlay.click(streamPlayClick);
 			$media.append($mediaPlay);
-			const progress = getMediaProgress(title, artist);
+			const progress = getMediaProgress(items[i].URL, title, artist);
 			if (progress.duration > 0) {
 				const currentTime = new Date(progress.currentTime * 1000).toISOString().slice(11, 19);
 				const duration = new Date(progress.duration * 1000).toISOString().slice(11, 19);
@@ -333,7 +378,7 @@ $(function(){
 			player.initMediaSession = function () {};
 		}
 
-		setMediaSessionActionHandler('play', () => { player.play(); });
+		setMediaSessionActionHandler('play', () => { playPlayer(); });
 		setMediaSessionActionHandler('pause', () => { player.pause(); });
 		setMediaSessionActionHandler('stop', () => {
 			player.pause();
@@ -387,21 +432,32 @@ $(function(){
 		updateMediaSessionMetadata();
 	}
 
-	function getMediaProgress(title, artist) {
-		let trackId = "ytdl-" + title + " - " + artist;
-		let obj = JSON.parse(localStorage.getItem(trackId))
-		if (obj) {
-			return {currentTime: obj.currentTime, duration: obj.duration, percent: (obj.currentTime/obj.duration*100)};
-		} else {
-			return {currentTime: 0, duration: 0, percent: 0};
+	function trackKey(url, title, artist) {
+		return "ytdl-" + (url || (title + " - " + artist));
+	}
+
+	function getMediaProgress(url, title, artist) {
+		let obj = storageGetJSON(trackKey(url, title, artist));
+		if (obj && Number.isFinite(obj.currentTime) && Number.isFinite(obj.duration) && obj.duration > 0) {
+			let currentTime = Math.min(Math.max(obj.currentTime, 0), obj.duration);
+			return {currentTime: currentTime, duration: obj.duration, percent: (currentTime / obj.duration * 100)};
+		}
+		return {currentTime: 0, duration: 0, percent: 0};
+	}
+
+	function playPlayer() {
+		try {
+			Promise.resolve(player.play()).catch((e) => console.error("play failed", e));
+		} catch (e) {
+			console.error("play failed", e);
 		}
 	}
 
 	function updatePlayer(url, title, artist, autoplay=false) {
 
-		trackId =  "ytdl-" + title + " - " + artist;
+		trackId = trackKey(url, title, artist);
 		currentTrack = { url: url, title: title, artist: artist };
-		document.title = trackId;
+		document.title = "ytdl-" + title + " - " + artist;
 
 		if( player === null ) {
 			player = new Shikwasa.Player({
@@ -418,7 +474,11 @@ $(function(){
 			initMediaSession();
 
 			player.on('loadedmetadata', (e) => {
-				let obj = JSON.parse(localStorage.getItem(trackId))
+				if (seekTimer !== null) {
+					clearInterval(seekTimer);
+					seekTimer = null;
+				}
+				let obj = storageGetJSON(trackId)
 				if (obj && obj.currentTime > 0) {
 					player.seek(obj.currentTime);
 					if (obj.playbackRate) {
@@ -430,7 +490,7 @@ $(function(){
 				seekTimer = setInterval(() => {
 					if (isPlaying()) {
 						let o = { currentTime: player.currentTime, duration: player.duration, timestamp: new Date().getTime(), playbackRate: player.playbackRate }
-						localStorage.setItem(trackId, JSON.stringify(o));
+						storageSetJSON(trackId, o);
 						updateMediaSessionPositionState();
 					}
 				}, 2000);
@@ -452,7 +512,7 @@ $(function(){
 		}
 
 		if(autoplay) {
-			player.play();
+			playPlayer();
 		}
 
 		// Add space for player at bottom of page
@@ -508,7 +568,7 @@ $(function(){
 
 	async function loadRecent() {
 		try {
-			const response = await fetch(sseHost + "/recent");
+			const response = await fetch(apiUrl("/recent"));
 			if (!response.ok) {
 				throw new Error(`Response status: ${response.status}`);
 			}
@@ -518,12 +578,18 @@ $(function(){
 		}
 	}
 
+	var sseConnectedOnce = false;
+
 	function setupEventSource () {
-		evtSource = new EventSource(sseHost + "/sse");
+		evtSource = new EventSource(apiUrl("/sse"));
 
 		evtSource.onopen = function (e) {
 			// Reset reconnect frequency upon successful connection
 			reconnectFrequencySeconds = 1;
+			if (sseConnectedOnce) {
+				loadRecent();
+			}
+			sseConnectedOnce = true;
 		};
 
 		evtSource.onerror = function (e) {
@@ -548,18 +614,29 @@ $(function(){
 });
 
 // cleanup storage (run once at start)
-for (let i = 0; i < localStorage.length; i++) {
-	let name = localStorage.key(i);
-	if (!name.startsWith("ytdl-")) {
-		continue
+(function cleanupLocalStorage() {
+	let keys = [];
+	try {
+		for (let i = 0; i < localStorage.length; i++) {
+			let name = localStorage.key(i);
+			if (name && name.startsWith("ytdl-")) {
+				keys.push(name);
+			}
+		}
+	} catch (e) {
+		console.warn("Unable to inspect local storage", e);
+		return;
 	}
-	let o = JSON.parse(localStorage.getItem(name));
-
-	if (o) {
+	for (let name of keys) {
+		let o = storageGetJSON(name);
+		if (!o || typeof o.timestamp !== "number") {
+			try { localStorage.removeItem(name); } catch (e) { /* ignore */ }
+			continue;
+		}
 		let delta = new Date().getTime() - o.timestamp;
 		// remove if older than 7 days
 		if (delta > 7 * 86400 * 1000) {
-			localStorage.removeItem(name);
+			try { localStorage.removeItem(name); } catch (e) { /* ignore */ }
 		}
 	}
-}
+})();
