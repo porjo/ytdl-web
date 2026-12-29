@@ -5,8 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
+	"mime"
 	"net/http"
 	"time"
 
@@ -22,10 +24,14 @@ const (
 
 	// default content expiry in seconds
 	DefaultExpiry = 24 * time.Hour
+
+	maxRequestBodyBytes = 1 << 20
 )
 
+var errInvalidRequest = errors.New("invalid request")
+
 type Request struct {
-	URL        string
+	URL        string   `json:"url"`
 	DeleteURLs []string `json:"delete_urls"`
 }
 
@@ -46,28 +52,47 @@ func (dl *dlHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	logger := dl.Logger.With("dl", r.RemoteAddr)
 	logger.Info("client connected")
 
-	decoder := json.NewDecoder(r.Body)
-	var req Request
-	err := decoder.Decode(&req)
-	if err != nil {
-		err = fmt.Errorf("JSON decode error: %w", err)
-		logger.Error("ServeHTTP JSON decode error", "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		_, err = w.Write([]byte(err.Error()))
-		if err != nil {
-			logger.Error("ServeHTTP response write error", "error", err)
-		}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	err = dl.msgHandler(r.Context(), req)
-	if err != nil {
-		logger.Error("msgHandler error", "error", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		_, err = w.Write([]byte(err.Error()))
-		if err != nil {
-			logger.Error("ServeHTTP response write error", "error", err)
+	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" {
+		http.Error(w, "Content-Type must be application/json", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodyBytes)
+	decoder := json.NewDecoder(r.Body)
+	decoder.DisallowUnknownFields()
+	var req Request
+	if err := decoder.Decode(&req); err != nil {
+		logger.Error("ServeHTTP JSON decode error", "error", err)
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+			return
 		}
+		http.Error(w, "invalid JSON request", http.StatusBadRequest)
+		return
+	}
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		logger.Error("ServeHTTP trailing JSON data")
+		http.Error(w, "invalid JSON request", http.StatusBadRequest)
+		return
+	}
+
+	if err := dl.msgHandler(r.Context(), req); err != nil {
+		logger.Error("msgHandler error", "error", err)
+		status := http.StatusInternalServerError
+		message := "request failed"
+		if errors.Is(err, errInvalidRequest) {
+			status = http.StatusBadRequest
+			message = err.Error()
+		}
+		http.Error(w, message, status)
 		return
 	}
 
@@ -77,7 +102,7 @@ func (dl *dlHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 func (dl *dlHandler) msgHandler(ctx context.Context, req Request) error {
 
 	if req.URL == "" && len(req.DeleteURLs) == 0 {
-		return fmt.Errorf("unknown parameters")
+		return fmt.Errorf("%w: URL or delete_urls is required", errInvalidRequest)
 	}
 
 	if len(req.DeleteURLs) > 0 {
@@ -86,7 +111,11 @@ func (dl *dlHandler) msgHandler(ctx context.Context, req Request) error {
 			return err
 		}
 	} else if req.URL != "" {
-		job := &jobs.Job{Payload: req.URL}
+		u, err := ytworker.ValidateURL(req.URL)
+		if err != nil {
+			return fmt.Errorf("%w: %v", errInvalidRequest, err)
+		}
+		job := &jobs.Job{Payload: u.String()}
 		dl.Dispatcher.Enqueue(job)
 	}
 

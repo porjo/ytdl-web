@@ -64,7 +64,7 @@ func DeleteFiles(urls []string, webRoot, outPath string) error {
 		fullPath := filepath.Join(webRoot, u)
 		rel, err := filepath.Rel(baseDir, fullPath)
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return fmt.Errorf("invalid file path: %q", u)
+			return fmt.Errorf("%w: invalid file path: %q", errInvalidRequest, u)
 		}
 		if err := os.Remove(fullPath); err != nil {
 			return err
