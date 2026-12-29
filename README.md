@@ -49,6 +49,9 @@ $ docker run -it -p 8080:8080 ghcr.io/porjo/ytdl-web
 
 or clone this Github repo and run `docker build` on it.
 
+The image runs as the unprivileged `ytdl` user. If you mount a volume for
+downloaded files, make sure it is writable by that user.
+
 then:
 - (optionally) configure [Caddy](https://caddyserver.com) proxy (see config below)
 

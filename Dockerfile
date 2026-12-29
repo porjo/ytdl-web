@@ -1,31 +1,30 @@
 # Build stage
-FROM golang:alpine AS build-env
+FROM golang:1.26-alpine AS build-env
 
-COPY . /go/src/github.com/porjo/ytdl-web
-WORKDIR /go/src/github.com/porjo/ytdl-web
-
-RUN apk update && \
-    apk upgrade && \
-	apk add git
-
-RUN go build -o ytdl-web
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 go build -trimpath -o ytdl-web .
 
 # Final stage
-FROM alpine
+FROM alpine:3.21
 
-RUN apk update && apk upgrade
+ARG YTDLP_VERSION=2026.10.21
 
-RUN apk --update add --no-cache ca-certificates curl python3 ffmpeg deno
-RUN curl -L https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp -o /usr/local/bin/yt-dlp
-RUN chmod a+rx /usr/local/bin/yt-dlp
+RUN apk add --no-cache ca-certificates curl python3 ffmpeg deno && \
+    curl -fsSL "https://github.com/yt-dlp/yt-dlp/releases/download/${YTDLP_VERSION}/yt-dlp" \
+        -o /usr/local/bin/yt-dlp && \
+    chmod a+rx /usr/local/bin/yt-dlp
 
-# Update yt-dlp once a week
-RUN echo '0 0 * * * /usr/local/bin/yt-dlp -U' >> /etc/crontabs/root
+RUN addgroup -S ytdl && adduser -S -G ytdl -h /home/ytdl ytdl && mkdir -p /home/ytdl && chown ytdl:ytdl /home/ytdl
 
 WORKDIR /app/ytdl-web
-COPY --from=build-env /go/src/github.com/porjo/ytdl-web/ /app/ytdl-web
+COPY --from=build-env /src/ytdl-web /app/ytdl-web/ytdl-web
+COPY --from=build-env /src/html /app/ytdl-web/html
+RUN mkdir -p /app/ytdl-web/html/dl && chown -R ytdl:ytdl /app/ytdl-web
 
-RUN chmod a+rx entrypoint.sh
+USER ytdl
 
-ENTRYPOINT ["/app/ytdl-web/entrypoint.sh"]
-CMD ["/app/ytdl-web/ytdl-web", "-cmd", "/usr/local/bin/yt-dlp", "-sponsorBlock"]
+ENTRYPOINT ["/app/ytdl-web/ytdl-web"]
+CMD ["-cmd", "/usr/local/bin/yt-dlp", "-sponsorBlock"]
