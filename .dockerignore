@@ -1,0 +1,8 @@
+.git
+.github
+.gitignore
+.dockerignore
+ytdl-web
+html/dl
+screenshot.png
+*.md
