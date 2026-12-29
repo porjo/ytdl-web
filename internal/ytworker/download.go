@@ -144,9 +144,10 @@ func (yt *Download) Work(j *jobs.Job) {
 	ctx, cancel := context.WithTimeout(yt.ctx, yt.maxProcessTime)
 	defer cancel()
 
-	url, err := url.Parse(j.Payload)
+	url, err := ValidateURL(j.Payload)
 	if err != nil {
-		slog.Error("unable to parse job URL", "url", j.Payload, "error", err)
+		slog.Error("invalid job URL", "url", j.Payload, "error", err)
+		yt.OutCh <- util.Msg{Key: KeyError, Value: Misc{Id: id, Msg: err.Error()}}
 		return
 	}
 
@@ -208,7 +209,8 @@ func (yt *Download) download(ctx context.Context, id int64, outCh chan<- util.Ms
 			"--sponsorblock-remove", yt.sponsorBlockCats,
 		}...)
 	}
-	args = append(args, url.String())
+	// End option parsing before passing the user-supplied URL.
+	args = append(args, "--", url.String())
 
 	slog.Info("Running command", "command", append([]string{yt.ytCmd}, args...))
 	cmdOutCh, cmdErrCh, err := command.RunCommandCh(ctx, yt.ytCmd, args...)
