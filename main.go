@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/porjo/ytdl-web/internal/jobs"
@@ -23,6 +25,19 @@ import (
 const (
 	MaxProcessTime = time.Second * 300
 )
+
+func denyHiddenPaths(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clean := path.Clean("/" + r.URL.Path)
+		for _, segment := range strings.Split(clean, "/") {
+			if strings.HasPrefix(segment, ".") {
+				http.NotFound(w, r)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 func main() {
 
@@ -183,7 +198,7 @@ func main() {
 
 	mux := http.NewServeMux()
 
-	mux.Handle("/", http.FileServer(http.Dir(*webRoot)))
+	mux.Handle("/", denyHiddenPaths(http.FileServer(http.Dir(*webRoot))))
 
 	mux.Handle("/sse", s)
 	mux.Handle("/dl", dlh)
