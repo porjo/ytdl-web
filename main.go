@@ -88,6 +88,7 @@ func main() {
 		slog.Error(err.Error())
 		os.Exit(1)
 	}
+	recentStore := NewRecentStore(*ffprobeCmd)
 	dispatcher := jobs.NewDispatcher(dl, 10)
 	go func() {
 		slog.Info("starting job dispatcher")
@@ -178,7 +179,7 @@ func main() {
 					// event has already been published, so a recent-list
 					// failure cannot leave the client waiting forever.
 					gruCtx, cancelRecent := context.WithTimeout(ctx, 10*time.Second)
-					recentURLs, err := GetRecentURLs(gruCtx, *webRoot, *outPath, *ffprobeCmd)
+					recentURLs, err := recentStore.Get(gruCtx, *webRoot, *outPath)
 					cancelRecent()
 					if err != nil {
 						logger.Error("GetRecentURLs error", "error", err)
@@ -218,7 +219,7 @@ func main() {
 	mux.Handle("/sse", s)
 	mux.Handle("/dl", dlh)
 	mux.HandleFunc("/recent", func(w http.ResponseWriter, r *http.Request) {
-		recentURLs, err := GetRecentURLs(r.Context(), *webRoot, *outPath, *ffprobeCmd)
+		recentURLs, err := recentStore.Get(r.Context(), *webRoot, *outPath)
 		if err != nil {
 			logger.Error("GetRecentURLS error", "error", err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -235,7 +236,7 @@ func main() {
 	})
 
 	slog.Info("starting cleanup routine...")
-	go fileCleanup(filepath.Join(*webRoot, *outPath), *expiry)
+	go fileCleanup(ctx, filepath.Join(*webRoot, *outPath), *expiry)
 
 	slog.Info("listening on port", "port", *port)
 

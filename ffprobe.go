@@ -47,23 +47,26 @@ func runFFprobe(ctx context.Context, ffprobeCmd, filename string) (*ffprobe, err
 }
 
 func titleArtistDescription(ff *ffprobe) (title, artist, description string) {
-	if ff.Format.Tags.Title != "" {
-		title = ff.Format.Tags.Title
-	}
-	if ff.Format.Tags.Artist != "" {
-		artist = ff.Format.Tags.Artist
-	}
-	if ff.Format.Tags.Description != "" {
-		description = ff.Format.Tags.Description
-	}
+	title = ff.Format.Tags.Title
+	artist = ff.Format.Tags.Artist
+	description = ff.Format.Tags.Description
 
-	if title == "" && len(ff.Streams) > 0 {
-		title = ff.Streams[0].Tags.Title
-		artist = ff.Streams[0].Tags.Artist
-		if artist == "" && ff.Streams[0].Tags.Show != "" {
-			artist = ff.Streams[0].Tags.Show
+	for _, stream := range ff.Streams {
+		if title == "" {
+			title = stream.Tags.Title
 		}
-		description = ff.Streams[0].Tags.Description
+		if artist == "" {
+			artist = stream.Tags.Artist
+			if artist == "" {
+				artist = stream.Tags.Show
+			}
+		}
+		if description == "" {
+			description = stream.Tags.Description
+		}
+		if title != "" && artist != "" && description != "" {
+			break
+		}
 	}
 	if title == "" {
 		title = "unknown title"
