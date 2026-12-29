@@ -142,13 +142,13 @@ $(function(){
 					$("#output").show();
 					$("#spinner").hide();
 					var $job = updateJob(msg);
-					$job.find('.status').prepend("Error: " + msg.Value.Msg + "\n");
+					$job.find('.status').prepend(document.createTextNode("Error: " + msg.Value.Msg + "\n"));
 					break;
 				case 'unknown':
 					$("#output").show();
 					$("#spinner").hide();
 					var $job = updateJob(msg);
-					$job.find('.status').prepend(msg.Value.Msg);
+					$job.find('.status').prepend(document.createTextNode(msg.Value.Msg + "\n"));
 					break;
 				case 'completed':
 					$("#spinner").hide();
